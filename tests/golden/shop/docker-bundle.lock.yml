@@ -1,5 +1,5 @@
 generator:
-  version: 0.6.0
+  version: 0.7.0
   format: 6
 bundle:
   name: shop
@@ -89,4 +89,4 @@ required_env:
 - MYSQL_EXTERNAL_ACCESS
 - VUE_EXTERNAL_ACCESS
 - VUE_NGINX_VITE_NGINX_EXTERNAL_ACCESS
-context_digest: sha256:241ca7853c2672a29559b5f263032fe25c71b25c5d23aa602c76c613c845ba48
+context_digest: sha256:8f7eaf558d0c7ddab8cdf9ae0e711b9fb7e311ffc01fdc311ee7cc5b89ba2511
