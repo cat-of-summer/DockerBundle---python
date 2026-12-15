@@ -20,6 +20,7 @@ from core.model import (
     MountMode,
     Origin,
     PlannedBind,
+    PlannedGpu,
     PlannedModule,
     PlannedService,
     PortSpec,
@@ -767,6 +768,7 @@ def build(
                     f".env declares it too; drop it with env: {{{entry.key}: drop}}"
                 )
     plan.binds = _binds(manifest, features, plan, problems, warnings)
+    plan.gpu = _gpu(manifest, plan, problems)
 
     if problems:
         raise PlanError(problems)
@@ -872,6 +874,35 @@ def _binds(
             )
             continue
         planned.append(item)
+    return planned
+
+
+def _gpu(manifest: Manifest, plan: BundlePlan, problems: list[str]) -> PlannedGpu | None:
+    """Turn ``gpu:`` into the switch ``.env`` flips, checked against the service mounts.
+
+    The manifest refuses a mode mounting over its own volumes and binds; the volumes a
+    service's compose file declared are only known here.
+    """
+    gpu = manifest.gpu
+    if gpu is None:
+        return None
+    default_env = f"{plan.module.prefix}_GPU" if plan.module is not None else "GPU"
+    planned = PlannedGpu(env=gpu.env or default_env, default=gpu.default, modes=dict(gpu.modes))
+    taken = {entry.key for entry in plan.env} | {bind.env for bind in plan.binds}
+    if planned.env in taken:
+        problems.append(
+            f"gpu: {planned.env} is already a key of a service's .env or a bind; "
+            f"name another with gpu.env"
+        )
+    for name, mode in planned.modes.items():
+        for volume in mode.volumes:
+            target = volume.split(":")[1]
+            for named, mounted in plan.named_volumes.items():
+                if _overlaps(target, mounted):
+                    problems.append(
+                        f"gpu.modes.{name}: {target} overlaps volume {named} at {mounted}; "
+                        f"one of them would hide the other"
+                    )
     return planned
 
 

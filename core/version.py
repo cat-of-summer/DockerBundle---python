@@ -1,4 +1,4 @@
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 #: Bumped whenever the shape of docker-bundle.yml changes incompatibly.
 MANIFEST_VERSION = 2

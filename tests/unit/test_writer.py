@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import yaml
+
 from core.model import (
     BundlePlan,
     EnvVar,
@@ -572,3 +574,88 @@ def test_a_command_probe_is_quoted_and_checked_by_the_healthcheck(tmp_path):
     assert "wait_for command 'pg_isready -q -h 127.0.0.1 -p 5432' 30 \"db\"" in entrypoint
     healthcheck = (output / "healthcheck.sh").read_text()
     assert "sh -c 'pg_isready -q -h 127.0.0.1 -p 5432' >/dev/null 2>&1" in healthcheck
+
+
+# -- gpu --------------------------------------------------------------------
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """Reads compose's own tags: ``!reset`` empties what extends would otherwise merge in."""
+
+
+_ComposeLoader.add_constructor("!reset", lambda loader, node: loader.construct_sequence(node))
+
+
+def _gpu_dist(tmp_path, gpu=None, **plan_kwargs):
+    from core.manifest import Manifest
+    from core.model import PlannedGpu
+
+    manifest_gpu = Manifest.from_dict({"gpu": gpu or ["wsl"]}).gpu
+    plan = BundlePlan(
+        name="layout",
+        gpu=PlannedGpu(env="GPU", default=manifest_gpu.default, modes=manifest_gpu.modes),
+        **plan_kwargs,
+    )
+    output = tmp_path / "dist"
+    writer.render(plan, output, image_ref="layout:test")
+    return output
+
+
+def test_gpu_modes_are_templates_the_bundle_extends_by_env(tmp_path):
+    output = _gpu_dist(tmp_path)
+    text = (output / "docker-compose.yml").read_text()
+    compose = yaml.load(text, Loader=_ComposeLoader)  # noqa: S506 - a SafeLoader subclass
+    services = compose["services"]
+
+    assert services["layout"]["extends"] == {"service": "layout-gpu-${GPU:-off}"}
+    # Without the reset the bundle would inherit the templates' profile and never start.
+    assert "    profiles: !reset []\n" in text
+    assert services["layout"]["profiles"] == []
+    assert services["layout-gpu-off"] == {"profiles": ["dockerbundle-gpu"]}
+    assert services["layout-gpu-wsl"] == {
+        "profiles": ["dockerbundle-gpu"],
+        "devices": ["/dev/dxg"],
+        "volumes": ["/usr/lib/wsl:/usr/lib/wsl:ro"],
+    }
+
+
+def test_gpu_env_example_lists_the_modes_and_defaults_to_off(tmp_path):
+    env = (_gpu_dist(tmp_path) / ".env.example").read_text()
+
+    assert "\n# ---- gpu " in env
+    assert "\n#   wsl: /dev/dxg, /usr/lib/wsl:/usr/lib/wsl:ro\n" in env
+    assert "\nGPU=off\n" in env
+
+
+def test_a_custom_gpu_mode_carries_its_environment_and_default(tmp_path):
+    gpu = {
+        "default": "dri",
+        "modes": {"dri": {"devices": ["/dev/dri"], "environment": {"NOTE": 'say "hi"'}}},
+    }
+    output = _gpu_dist(tmp_path, gpu)
+    compose = yaml.load(  # noqa: S506 - a SafeLoader subclass
+        (output / "docker-compose.yml").read_text(), Loader=_ComposeLoader
+    )
+
+    assert compose["services"]["layout"]["extends"]["service"] == "layout-gpu-${GPU:-dri}"
+    assert compose["services"]["layout-gpu-dri"]["environment"] == {"NOTE": 'say "hi"'}
+    assert "\nGPU=dri\n" in (output / ".env.example").read_text()
+
+
+def test_gpu_is_recorded_in_the_lock(tmp_path):
+    lock = yaml.safe_load((_gpu_dist(tmp_path) / "docker-bundle.lock.yml").read_text())
+    assert lock["gpu"] == {
+        "env": "GPU",
+        "default": "off",
+        "modes": {"wsl": {"devices": ["/dev/dxg"], "volumes": ["/usr/lib/wsl:/usr/lib/wsl:ro"]}},
+    }
+
+
+def test_no_gpu_leaves_compose_env_and_lock_as_they_were(tmp_path):
+    output = tmp_path / "dist"
+    writer.render(BundlePlan(name="stand"), output, image_ref="stand:test")
+
+    compose = (output / "docker-compose.yml").read_text()
+    assert "extends:" not in compose and "profiles" not in compose and "-gpu-" not in compose
+    assert "gpu" not in (output / ".env.example").read_text()
+    assert "gpu" not in yaml.safe_load((output / "docker-bundle.lock.yml").read_text())

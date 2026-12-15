@@ -19,7 +19,7 @@ from pathlib import Path
 import yaml
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from core.model import PUBLISH_NONE, BundlePlan, EnvVar, PlannedService
+from core.model import GPU_OFF, PUBLISH_NONE, BundlePlan, EnvVar, PlannedService
 from core.paths import LOCK_NAME, resource_dir
 from core.version import GENERATOR_VERSION, __version__
 from discover.interpolate import (
@@ -252,6 +252,25 @@ def _retarget_port(value: str, moved: dict[int, int]) -> str:
 def _escape(value: str) -> str:
     """Make a label value safe inside the double-quoted YAML scalar the template emits."""
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _gpu_templates(plan: BundlePlan) -> list[dict]:
+    """The services the bundle extends by GPU mode, ``off`` first.
+
+    ``off`` is an empty service: extends needs something to name when the card is off.
+    """
+    if plan.gpu is None:
+        return []
+    templates = [{"service": plan.gpu.service(plan.name, GPU_OFF), "devices": [],
+                  "volumes": [], "environment": []}]
+    for name, mode in plan.gpu.modes.items():
+        templates.append({
+            "service": plan.gpu.service(plan.name, name),
+            "devices": [_escape(device) for device in mode.devices],
+            "volumes": [_escape(volume) for volume in mode.volumes],
+            "environment": [(key, _escape(value)) for key, value in mode.environment.items()],
+        })
+    return templates
 
 
 def _replica_vars(plan: BundlePlan) -> dict[str, int]:
@@ -508,6 +527,8 @@ def render(
             published_ports=_published(plan),
             labels=container_labels,
             shm_size=shm_size,
+            gpu_modes=[GPU_OFF, *plan.gpu.modes] if plan.gpu else [],
+            gpu_templates=_gpu_templates(plan),
             sidecar_labels={
                 service.spec.name: [
                     f"{key}={_escape(value)}"
@@ -617,6 +638,23 @@ def _lock(
                 ("logs", plan.module.logs),
             )
             if value
+        }
+    if plan.gpu is not None:
+        payload["gpu"] = {
+            "env": plan.gpu.env,
+            "default": plan.gpu.default,
+            "modes": {
+                name: {
+                    key: value
+                    for key, value in (
+                        ("devices", list(mode.devices)),
+                        ("volumes", list(mode.volumes)),
+                        ("environment", dict(mode.environment)),
+                    )
+                    if value
+                }
+                for name, mode in plan.gpu.modes.items()
+            },
         }
     if not plan.binds:
         # Absent rather than empty: a bundle without binds keeps the lock it always had.

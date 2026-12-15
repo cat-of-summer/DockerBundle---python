@@ -20,7 +20,7 @@ from typing import Any
 import yaml
 
 from core import features as features_mod
-from core.model import PUBLISH_NONE, MountMode, ServiceMode
+from core.model import GPU_OFF, PUBLISH_NONE, GpuMode, MountMode, ServiceMode
 from core.version import MANIFEST_VERSION
 
 DEFAULT_BASES: dict[str, str] = {
@@ -241,6 +241,172 @@ class Bind:
 
 def default_bind_host(name: str, root: str = "") -> str:
     return f"{root.rstrip('/')}/{name}" if root else f"./{name}"
+
+
+#: GPU modes a name alone stands for: ``gpu: [wsl]``.
+GPU_PRESETS: dict[str, GpuMode] = {
+    # Docker Desktop on WSL2: the paravirtual GPU and the D3D12 libraries with the Windows
+    # driver behind them (lib/ and drivers/). No NVIDIA Container Toolkit, no gpus: all.
+    "wsl": GpuMode(devices=["/dev/dxg"], volumes=["/usr/lib/wsl:/usr/lib/wsl:ro"]),
+}
+
+#: A mode name ends up in a compose service name, ``<bundle>-gpu-<mode>``.
+_GPU_MODE_NAME = re.compile(r"^[a-z][a-z0-9_-]*$")
+_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _gpu_mode_name(raw: Any) -> str:
+    # YAML reads a bare `off` as false.
+    return GPU_OFF if raw is False else str(raw)
+
+
+@dataclass
+class Gpu:
+    """A video card the deployment switches on from ``.env``, in the one compose file.
+
+    Passing a device through cannot be left in the compose file unconditionally: on a host
+    without it the container does not start at all. Each mode here becomes a template
+    service the bundle service extends by a name ``.env`` completes, so the same file runs
+    with the card (``GPU=wsl``) and without it (``GPU=off``).
+    """
+
+    modes: dict[str, GpuMode] = field(default_factory=dict)
+    """Mode name -> what it adds. ``off`` is implicit."""
+
+    default: str = GPU_OFF
+    """The mode ``.env.example`` writes. ``off`` keeps a fresh deployment starting anywhere."""
+
+    env: str = ""
+    """The ``.env`` key; empty means ``GPU``, or ``<NAME>_GPU`` in a module."""
+
+    def to_dict(self) -> dict[str, Any]:
+        bodies: dict[str, Any] = {}
+        for name, mode in self.modes.items():
+            if GPU_PRESETS.get(name) == mode:
+                bodies[name] = {}
+                continue
+            body: dict[str, Any] = {}
+            if mode.devices:
+                body["devices"] = list(mode.devices)
+            if mode.volumes:
+                body["volumes"] = list(mode.volumes)
+            if mode.environment:
+                body["environment"] = dict(mode.environment)
+            bodies[name] = body
+        data: dict[str, Any] = {
+            "modes": list(bodies) if not any(bodies.values()) else bodies,
+        }
+        if self.default != GPU_OFF:
+            data["default"] = self.default
+        if self.env:
+            data["env"] = self.env
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> Gpu | None:
+        where = "gpu"
+        if raw is None or raw is False:
+            return None
+        if isinstance(raw, (str, list)):
+            raw = {"modes": raw}
+        if not isinstance(raw, dict):
+            raise ManifestError(f"{where}: expected a mode name, a list of them or a mapping")
+        unknown = set(raw) - {"modes", "default", "env"}
+        if unknown:
+            raise ManifestError(
+                f"{where}: unknown key(s) {', '.join(sorted(unknown))}; "
+                f"expected modes, default or env"
+            )
+
+        modes_raw = raw.get("modes")
+        if isinstance(modes_raw, str):
+            modes_raw = [modes_raw]
+        if isinstance(modes_raw, list):
+            modes_raw = {str(name): None for name in modes_raw}
+        if not isinstance(modes_raw, dict) or not modes_raw:
+            raise ManifestError(
+                f"{where}.modes: name at least one mode, e.g. [wsl] "
+                f"(built in: {', '.join(sorted(GPU_PRESETS))})"
+            )
+        modes = {
+            str(name): _gpu_mode(str(name), body) for name, body in modes_raw.items()
+        }
+
+        default = _gpu_mode_name(raw.get("default", GPU_OFF))
+        if default != GPU_OFF and default not in modes:
+            raise ManifestError(
+                f"{where}.default: {default!r} is not one of off, {', '.join(modes)}"
+            )
+        env = str(raw.get("env") or "")
+        if env and not _ENV_KEY.match(env):
+            raise ManifestError(f"{where}.env: {env!r} is not a valid environment variable name")
+        return cls(modes=modes, default=default, env=env)
+
+
+def _gpu_mode(name: str, body: Any) -> GpuMode:
+    where = f"gpu.modes.{name}"
+    if name == GPU_OFF:
+        raise ManifestError(f"{where}: off is always there and adds nothing; do not declare it")
+    if not _GPU_MODE_NAME.match(name):
+        raise ManifestError(
+            f"{where}: the name becomes part of a compose service name; use lowercase "
+            f"letters, digits, - and _"
+        )
+    if not body:
+        preset = GPU_PRESETS.get(name)
+        if preset is None:
+            raise ManifestError(
+                f"{where}: not a built-in mode ({', '.join(sorted(GPU_PRESETS))}); "
+                f"give it devices:, volumes: or environment:"
+            )
+        return GpuMode(
+            devices=list(preset.devices),
+            volumes=list(preset.volumes),
+            environment=dict(preset.environment),
+        )
+    if not isinstance(body, dict):
+        raise ManifestError(f"{where}: expected a mapping of devices, volumes and environment")
+    unknown = set(body) - {"devices", "volumes", "environment"}
+    if unknown:
+        raise ManifestError(
+            f"{where}: unknown key(s) {', '.join(sorted(unknown))}; "
+            f"expected devices, volumes or environment"
+        )
+
+    def strings(key: str) -> list[str]:
+        items = body.get(key) or []
+        if isinstance(items, str):
+            items = [items]
+        if not isinstance(items, list) or not all(
+            isinstance(item, str) and item.strip() and not any(c.isspace() for c in item)
+            for item in items
+        ):
+            raise ManifestError(f"{where}.{key}: expected a list of non-empty strings")
+        return list(items)
+
+    devices = strings("devices")
+    volumes = strings("volumes")
+    for volume in volumes:
+        parts = volume.split(":")
+        if len(parts) not in (2, 3) or not parts[1].startswith("/") or (
+            len(parts) == 3 and parts[2] not in ("ro", "rw")
+        ):
+            raise ManifestError(
+                f"{where}.volumes: expected source:/container/path[:ro], got {volume!r}"
+            )
+    environment_raw = body.get("environment") or {}
+    if not isinstance(environment_raw, dict):
+        raise ManifestError(f"{where}.environment: expected a mapping of name -> value")
+    environment: dict[str, str] = {}
+    for key, value in environment_raw.items():
+        if not _ENV_KEY.match(str(key)):
+            raise ManifestError(f"{where}.environment: {key!r} is not a valid variable name")
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        environment[str(key)] = "" if value is None else str(value)
+    if not (devices or volumes or environment):
+        raise ManifestError(f"{where}: adds nothing; give it devices:, volumes: or environment:")
+    return GpuMode(devices=devices, volumes=volumes, environment=environment)
 
 
 @dataclass
@@ -575,7 +741,10 @@ def _refuse_retired_keys(raw: dict[str, Any], name: str) -> None:
 
 
 def _check_bind_paths(
-    binds: dict[str, Bind], volumes: dict[str, Conditional], hooks: str = ""
+    binds: dict[str, Bind],
+    volumes: dict[str, Conditional],
+    hooks: str = "",
+    gpu: Gpu | None = None,
 ) -> None:
     """Refuse two mounts of one container path, or one nested inside another.
 
@@ -592,6 +761,17 @@ def _check_bind_paths(
             a, b = PurePosixPath(path), PurePosixPath(other)
             if a == b or a in b.parents or b in a.parents:
                 raise ManifestError(f"{other_where}: {other} overlaps {where} at {path}")
+    # One GPU mode is merged in at a time, so modes may share a path among themselves.
+    gpu_targets = {
+        (name, volume.split(":")[1].rstrip("/") or "/")
+        for name, mode in (gpu.modes.items() if gpu else ())
+        for volume in mode.volumes
+    }
+    for name, target in sorted(gpu_targets):
+        for where, path in taken:
+            a, b = PurePosixPath(path), PurePosixPath(target)
+            if a == b or a in b.parents or b in a.parents:
+                raise ManifestError(f"gpu.modes.{name}: {target} overlaps {where} at {path}")
     for name, bind in binds.items():
         if bind.host in hosts:
             raise ManifestError(
@@ -655,6 +835,9 @@ class Manifest:
     """Lay ``dist/`` out as a module of a larger compose build; ``None`` keeps a standalone
     bundle."""
 
+    gpu: Gpu | None = None
+    """A video card ``.env`` switches on and off; ``None`` passes none through."""
+
     labels: dict[str, Conditional] = field(default_factory=dict)
     """Labels forced onto the bundle container, overriding what the services declared.
 
@@ -714,6 +897,8 @@ class Manifest:
             }
         if self.module is not None:
             data["module"] = self.module.to_dict()
+        if self.gpu is not None:
+            data["gpu"] = self.gpu.to_dict()
         if self.binds:
             data["binds"] = {
                 name: bind.to_dict(name, self.module.data if self.module else "")
@@ -823,7 +1008,8 @@ class Manifest:
         binds = {
             str(name): Bind.from_dict(str(name), item, root) for name, item in binds_raw.items()
         }
-        _check_bind_paths(binds, volumes, module.hooks if module else "")
+        gpu = Gpu.from_dict(raw.get("gpu"))
+        _check_bind_paths(binds, volumes, module.hooks if module else "", gpu)
 
         labels_raw = raw.get("labels") or {}
         if not isinstance(labels_raw, dict):
@@ -865,6 +1051,7 @@ class Manifest:
             volumes=volumes,
             binds=binds,
             module=module,
+            gpu=gpu,
             labels=labels,
             globals=[str(g) for g in (raw.get("globals") or DEFAULT_GLOBALS)],
             env=env,

@@ -15,6 +15,15 @@ name: {{ plan.name }}${INSTANCE:-}
 {% endif %}
 services:
   {{ plan.name }}:
+{% if plan.gpu %}
+    # Video card: {{ plan.gpu.env }} in .env picks the mode ({{ gpu_modes | join(', ') }}). extends merges in
+    # what the {{ plan.name }}-gpu-<mode> service at the end of this file adds; off adds
+    # nothing, so the container starts on any host. Needs Docker Compose 2.24+.
+    extends:
+      service: {{ plan.name }}-gpu-${{ "{" }}{{ plan.gpu.env }}:-{{ plan.gpu.default }}}
+    # The modes sit in a profile so that up never starts them; this service must not.
+    profiles: !reset []
+{% endif %}
     image: ${BUNDLE_IMAGE:-{{ image_ref }}}
 {% if plan.module and plan.module.context %}
     # Pulled first; built from the module only when the image cannot be pulled.
@@ -150,6 +159,33 @@ services:
 {% endfor %}
 {% endif %}
 {% endfor %}
+{% if plan.gpu %}
+
+  # GPU modes: never started on their own, only merged into {{ plan.name }} by extends.
+  # A mode whose device this host lacks stops the container from starting.
+{% for mode in gpu_templates %}
+  {{ mode.service }}:
+    profiles: [{{ plan.gpu.profile }}]
+{% if mode.devices %}
+    devices:
+{% for device in mode.devices %}
+      - "{{ device }}"
+{% endfor %}
+{% endif %}
+{% if mode.volumes %}
+    volumes:
+{% for volume in mode.volumes %}
+      - "{{ volume }}"
+{% endfor %}
+{% endif %}
+{% if mode.environment %}
+    environment:
+{% for key, value in mode.environment %}
+      {{ key }}: "{{ value }}"
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% endif %}
 {% if plan.named_volumes %}
 
 volumes:

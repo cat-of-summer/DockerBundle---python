@@ -388,3 +388,40 @@ def test_a_closed_port_takes_its_variable_out_of_the_env(catalog, registry):
     assert [entry.value for entry in plan.env if entry.key == "EXTERNAL_ACCESS"] == [
         next(var.value for var in published.env_vars if var.key == "EXTERNAL_ACCESS")
     ]
+
+
+# -- gpu --------------------------------------------------------------------
+
+
+def test_gpu_is_switched_by_gpu_in_a_standalone_bundle(catalog, registry):
+    plan = plan_for(catalog, registry, ALL, **RESOLVED, gpu=Manifest.from_dict({"gpu": "wsl"}).gpu)
+
+    assert (plan.gpu.env, plan.gpu.default) == ("GPU", "off")
+    assert plan.gpu.modes["wsl"].devices == ["/dev/dxg"]
+    assert plan.gpu.service("test", "wsl") == "test-gpu-wsl"
+
+
+def test_no_gpu_section_plans_no_gpu(catalog, registry):
+    assert plan_for(catalog, registry, ALL, **RESOLVED).gpu is None
+
+
+def test_a_module_names_its_own_gpu_key(catalog, registry, tmp_path):
+    manifest = Manifest.from_dict({"module": {"data": "data"}, "gpu": ["wsl"]})
+    plan = plan_for(
+        catalog, registry, ALL, **RESOLVED, module=manifest.module, gpu=manifest.gpu,
+        path=tmp_path / "docker-bundle.yml",
+    )
+    # Modules share the including build's .env; one GPU key would switch all of them.
+    assert plan.gpu.env == "TEST_GPU"
+
+
+def test_a_gpu_key_a_service_already_uses_blocks_generation(catalog, registry):
+    gpu = Manifest.from_dict({"gpu": {"modes": ["wsl"], "env": "DB_HOST"}}).gpu
+    with pytest.raises(PlanError, match="DB_HOST is already a key"):
+        plan_for(catalog, registry, ALL, **RESOLVED, gpu=gpu)
+
+
+def test_a_gpu_mount_over_a_service_volume_blocks_generation(catalog, registry):
+    gpu = Manifest.from_dict({"gpu": {"modes": {"x": {"volumes": ["/x:/var/lib/mysql"]}}}}).gpu
+    with pytest.raises(PlanError, match="gpu.modes.x: /var/lib/mysql overlaps volume mysql_data"):
+        plan_for(catalog, registry, ALL, **RESOLVED, gpu=gpu)

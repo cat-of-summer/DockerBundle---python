@@ -485,6 +485,55 @@ class PlannedModule:
 
 
 @dataclass
+class GpuMode:
+    """What one GPU mode adds to the bundle container: devices, mounts, environment."""
+
+    devices: list[str] = field(default_factory=list)
+    """Compose ``devices:`` entries, e.g. ``/dev/dxg``."""
+
+    volumes: list[str] = field(default_factory=list)
+    """Compose short-syntax mounts, e.g. ``/usr/lib/wsl:/usr/lib/wsl:ro``."""
+
+    environment: dict[str, str] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        """One line for the ``.env.example`` comment: every device, mount and variable."""
+        parts = [*self.devices, *self.volumes]
+        parts += [f"{key}={value}" for key, value in self.environment.items()]
+        return ", ".join(parts)
+
+
+#: The mode every GPU switch has: nothing added, the container starts on any host.
+GPU_OFF = "off"
+
+
+@dataclass
+class PlannedGpu:
+    """A video card the deployment switches on from ``.env``, without a second compose file.
+
+    The bundle service extends ``<name>-gpu-${GPU:-off}``: one template service per mode,
+    kept out of ``up`` by a profile nobody enables. Only the template ``.env`` names is
+    merged in, so a host without the device still starts the container with ``off``.
+    """
+
+    env: str
+    """The ``.env`` key that picks the mode, e.g. ``GPU``."""
+
+    default: str
+    """The mode ``.env.example`` writes and an unset key falls back to."""
+
+    modes: dict[str, GpuMode] = field(default_factory=dict)
+    """Mode name -> what it adds; ``off`` is implicit and not listed."""
+
+    profile: str = "dockerbundle-gpu"
+    """Profile the templates sit in so ``up`` never starts them on their own."""
+
+    def service(self, bundle: str, mode: str) -> str:
+        """The template service a mode is merged in from, e.g. ``layout-gpu-wsl``."""
+        return f"{bundle}-gpu-{mode}"
+
+
+@dataclass
 class BundlePlan:
     """Everything the renderer needs. Produced by :mod:`plan.builder`."""
 
@@ -511,6 +560,9 @@ class BundlePlan:
 
     module: PlannedModule | None = None
     """Set when ``dist/`` is laid out as a module of a larger compose build."""
+
+    gpu: PlannedGpu | None = None
+    """Set when ``.env`` can switch a video card into the bundle container."""
 
     network: str = "network"
     network_external: bool = True

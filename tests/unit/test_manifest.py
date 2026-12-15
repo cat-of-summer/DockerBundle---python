@@ -397,3 +397,93 @@ def test_hooks_cannot_share_a_path_with_a_bind():
         Manifest.from_dict(
             {"module": {"hooks": "/etc/toolkit"}, "binds": {"tk": "/etc/toolkit/x"}}
         )
+
+
+# -- gpu --------------------------------------------------------------------
+
+
+def test_no_gpu_section_writes_none_back(tmp_path):
+    manifest = Manifest.from_dict({"name": "stand"})
+    assert manifest.gpu is None
+    assert "gpu" not in yaml.safe_load(manifest.save(tmp_path / NAME).read_text())
+
+
+@pytest.mark.parametrize("raw", ["wsl", ["wsl"], {"modes": ["wsl"]}, {"modes": {"wsl": None}}])
+def test_a_built_in_mode_is_named_by_itself(raw, tmp_path):
+    manifest = Manifest.from_dict({"gpu": raw})
+    mode = manifest.gpu.modes["wsl"]
+
+    assert mode.devices == ["/dev/dxg"]
+    assert mode.volumes == ["/usr/lib/wsl:/usr/lib/wsl:ro"]
+    assert (manifest.gpu.default, manifest.gpu.env) == ("off", "")
+    # Written back in its shortest form.
+    written = yaml.safe_load(manifest.save(tmp_path / NAME).read_text())
+    assert written["gpu"] == {"modes": ["wsl"]}
+
+
+def test_a_custom_mode_round_trips(tmp_path):
+    raw = {
+        "env": "LT_CARD",
+        # YAML reads a bare off as false; it still means the mode.
+        "default": False,
+        "modes": {
+            "wsl": {},
+            "dri": {
+                "devices": ["/dev/dri"],
+                "volumes": ["./icd:/etc/vulkan/icd.d:ro"],
+                "environment": {"LIBVA_DRIVER_NAME": "iHD", "GPU_ON": True},
+            },
+        },
+    }
+    manifest = Manifest.from_dict({"gpu": raw})
+    assert manifest.gpu.default == "off"
+    assert manifest.gpu.modes["dri"].environment == {"LIBVA_DRIVER_NAME": "iHD", "GPU_ON": "true"}
+
+    reloaded = Manifest.load(manifest.save(tmp_path / NAME))
+    assert reloaded.gpu == manifest.gpu
+    written = yaml.safe_load((tmp_path / NAME).read_text())["gpu"]
+    assert written["modes"]["wsl"] == {} and "default" not in written
+    assert written["env"] == "LT_CARD"
+
+
+def test_gpu_false_is_no_gpu():
+    assert Manifest.from_dict({"gpu": False}).gpu is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ({"modes": []}, "at least one mode"),
+        ({"modes": ["cuda"]}, "not a built-in mode"),
+        ({"modes": ["off"]}, "always there"),
+        ({"modes": {"Wsl": None}}, "service name"),
+        ({"modes": {"x": {"devices": ["/dev/x"], "gpus": "all"}}}, "unknown key"),
+        ({"modes": {"x": {"devices": "/dev/a /dev/b"}}}, "non-empty strings"),
+        ({"modes": {"x": {"volumes": ["/usr/lib/wsl"]}}}, "source:/container/path"),
+        ({"modes": {"x": {"volumes": ["/a:/b:rx"]}}}, "source:/container/path"),
+        ({"modes": {"x": {"environment": {"BAD-KEY": "1"}}}}, "valid variable name"),
+        ({"modes": {"x": {}}}, "not a built-in mode"),
+        ({"modes": ["wsl"], "default": "on"}, "not one of off, wsl"),
+        ({"modes": ["wsl"], "env": "GPU MODE"}, "valid environment variable"),
+        ({"modes": ["wsl"], "when": "x"}, "unknown key"),
+        (42, "expected a mode name"),
+    ],
+)
+def test_bad_gpu_sections_are_refused(raw, message):
+    with pytest.raises(ManifestError, match=message):
+        Manifest.from_dict({"gpu": raw})
+
+
+def test_a_gpu_mount_over_a_volume_or_bind_is_refused():
+    with pytest.raises(ManifestError, match="gpu.modes.wsl: /usr/lib/wsl overlaps volumes.libs"):
+        Manifest.from_dict({"volumes": {"libs": "/usr/lib"}, "gpu": ["wsl"]})
+    with pytest.raises(ManifestError, match="overlaps binds.drivers"):
+        Manifest.from_dict({"binds": {"drivers": "/usr/lib/wsl/drivers"}, "gpu": ["wsl"]})
+
+
+def test_two_gpu_modes_may_mount_the_same_path():
+    # Only one mode is merged in at a time.
+    gpu = Manifest.from_dict(
+        {"gpu": {"modes": {"a": {"volumes": ["/x:/opt/gpu"]}, "b": {"volumes": ["/y:/opt/gpu"]}}}}
+    ).gpu
+    assert set(gpu.modes) == {"a", "b"}
